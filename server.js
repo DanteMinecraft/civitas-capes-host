@@ -18,6 +18,7 @@ if (COOKIE_SECRET.length < 32) throw new Error('COOKIE_SECRET must be at least 3
 if (PUBLIC_HOST === ADMIN_HOST) throw new Error('PUBLIC_HOST and ADMIN_HOST must be different.');
 
 const sessions = new Map();
+const playerNameCache = new Map();
 
 const rateLimits = new Map();
 
@@ -341,6 +342,30 @@ async function adminRoute(req, res, url) {
   if (url.pathname.startsWith('/api/')) {
     const s = adminGate(req, res); if (!s) return;
     if (req.method === 'GET' && url.pathname === '/api/data') return json(res, 200, { capes: await readJson('capes.json'), players: await readJson('players.json') });
+    if (req.method === 'GET' && url.pathname === '/api/player-name') {
+      const uuid = String(url.searchParams.get('uuid') || '').replace(/-/g, '').toLowerCase();
+      if (!/^[0-9a-f]{32}$/.test(uuid)) return json(res, 400, { error: 'Invalid UUID' });
+      const cached = playerNameCache.get(uuid);
+      if (cached && cached.expiresAt > Date.now()) return json(res, 200, { name: cached.name });
+      try {
+        const response = await fetch(`https://sessionserver.mojang.com/session/minecraft/profile/${uuid}`, {
+          headers: { 'Accept': 'application/json', 'User-Agent': 'Civitas-Capes-Admin/1.0' },
+          signal: AbortSignal.timeout(5000)
+        });
+        if (response.status === 204 || response.status === 404) {
+          playerNameCache.set(uuid, { name: null, expiresAt: Date.now() + 10 * 60_000 });
+          return json(res, 200, { name: null });
+        }
+        if (!response.ok) throw new Error(`Mojang API returned ${response.status}`);
+        const profile = await response.json();
+        const name = typeof profile.name === 'string' ? profile.name : null;
+        playerNameCache.set(uuid, { name, expiresAt: Date.now() + 6 * 60 * 60_000 });
+        return json(res, 200, { name });
+      } catch (error) {
+        console.error('Minecraft profile lookup failed:', error.message);
+        return json(res, 200, { name: null, unavailable: true });
+      }
+    }
     if (req.method === 'DELETE' && url.pathname.startsWith('/api/capes/')) {
       const id = decodeURIComponent(url.pathname.slice('/api/capes/'.length));
       if (!/^[a-z0-9_-]{1,48}$/.test(id)) return json(res, 400, { error: 'Invalid cape ID' });
