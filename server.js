@@ -341,6 +341,38 @@ async function adminRoute(req, res, url) {
   if (url.pathname.startsWith('/api/')) {
     const s = adminGate(req, res); if (!s) return;
     if (req.method === 'GET' && url.pathname === '/api/data') return json(res, 200, { capes: await readJson('capes.json'), players: await readJson('players.json') });
+    if (req.method === 'DELETE' && url.pathname.startsWith('/api/capes/')) {
+      const id = decodeURIComponent(url.pathname.slice('/api/capes/'.length));
+      if (!/^[a-z0-9_-]{1,48}$/.test(id)) return json(res, 400, { error: 'Invalid cape ID' });
+      const catalog = await readJson('capes.json');
+      const cape = catalog.capes.find(entry => entry.id === id);
+      if (!cape) return json(res, 404, { error: 'Cape not found' });
+      const players = await readJson('players.json');
+      catalog.capes = catalog.capes.filter(entry => entry.id !== id);
+      for (const player of players.players) {
+        player.unlockedCapes = (player.unlockedCapes || []).filter(capeId => capeId !== id);
+        if (player.activeCape === id) player.activeCape = player.unlockedCapes[0] || null;
+      }
+      // Persist both records after the catalog has been validated. Keep the texture file
+      // unless it is a locally hosted asset and no remaining cape references it.
+      validateCatalog(catalog);
+      await writeJson('capes.json', catalog);
+      await writeJson('players.json', players);
+      try {
+        const imageUrl = new URL(cape.location);
+        if (imageUrl.hostname === PUBLIC_HOST && imageUrl.pathname.startsWith('/capes/')) {
+          const filename = path.basename(decodeURIComponent(imageUrl.pathname.slice('/capes/'.length)));
+          const stillUsed = catalog.capes.some(entry => {
+            try { const u = new URL(entry.location); return u.hostname === PUBLIC_HOST && path.basename(u.pathname) === filename; }
+            catch { return false; }
+          });
+          if (!stillUsed && /^[a-zA-Z0-9._-]+\.(png|jpg|jpeg|webp)$/i.test(filename)) {
+            await fs.unlink(path.join(DATA_DIR, 'capes', filename)).catch(error => { if (error.code !== 'ENOENT') throw error; });
+          }
+        }
+      } catch (error) { console.error('Cape texture cleanup failed:', error); }
+      return json(res, 200, { ok: true, removed: id });
+    }
     if (req.method === 'PUT' && url.pathname === '/api/capes') {
       const x = JSON.parse((await body(req)).toString('utf8')); validateCatalog(x); await writeJson('capes.json', x); return json(res, 200, { ok: true });
     }
